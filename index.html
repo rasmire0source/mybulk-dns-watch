@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="google-site-verification" content="YCLZHwyiT0KS8206qRtgYX2ukndJ6QrtYBWB6uUj_6Q" />
   <title>Bulk DNS Watch</title>
   <!-- Pre-warm TLS connections to DoH resolvers so the first Check DNS click is fast & accurate -->
   <link rel="preconnect" href="https://dns.google" crossorigin />
@@ -273,9 +272,6 @@
             <button type="button" data-type="NS" class="record-pill px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-white text-slate-700 border-slate-200 hover:border-red-300 hover:bg-red-50/50">
               NS
             </button>
-            <button type="button" data-type="SOA" class="record-pill px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-white text-slate-700 border-slate-200 hover:border-red-300 hover:bg-red-50/50">
-              SOA
-            </button>
             <button type="button" data-type="DMARC" class="record-pill px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-white text-slate-700 border-slate-200 hover:border-red-300 hover:bg-red-50/50">
               DMARC
             </button>
@@ -457,6 +453,11 @@
         selectedType: 'A',
         isRunning: false,
         activeController: null,
+        autoRecheckActive: false,
+        autoRecheckCountdown: 0,
+        autoRecheckAttempts: 0,
+        autoRecheckStartedAt: 0,
+        autoRecheckTimer: null,
         results: [],
         dnsblCache: new Map(),
         domainDnsblCache: new Map(),
@@ -802,8 +803,6 @@
         return subnet;
       }
 
-      // RFC / draft-vixie-dnsext-dns0x20 QNAME case randomization to bypass case-sensitive
-      // recursive/edge caches while remaining 100% RFC 4343 compliant with authoritative NS.
       function randomizeDnsCase(qname) {
         return String(qname || '')
           .split('')
@@ -823,14 +822,10 @@
             val = val.slice(1, -1).replace(/"\s*"/g, '');
           }
           val = val.replace(/\\"/g, '"').trim();
-        } else if (
-          type === 'NS' ||
-          type === 'CNAME' ||
-          type === 'PTR' ||
-          type === 'MX' ||
-          type === 'SOA'
-        ) {
+        } else if (type === 'NS' || type === 'CNAME' || type === 'PTR' || type === 'MX') {
           val = val.replace(/\.$/, '').trim().toLowerCase();
+        } else if (type === 'SOA') {
+          val = val.toLowerCase();
         }
         return val;
       }
@@ -879,9 +874,9 @@
         }
         const buf = new Uint8Array(12 + qnameLen + 4);
         const view = new DataView(buf.buffer);
-        view.setUint16(0, 0x0000); // ID 0
-        view.setUint16(2, cd ? 0x0110 : 0x0100); // RD=1 (+ CD=1 when requested)
-        view.setUint16(4, 1);      // QDCOUNT = 1
+        view.setUint16(0, 0x0000);
+        view.setUint16(2, cd ? 0x0110 : 0x0100);
+        view.setUint16(4, 1);
 
         let offset = 12;
         for (const lbl of labels) {
@@ -892,7 +887,7 @@
         }
         buf[offset++] = 0;
         view.setUint16(offset, qtypeCode);
-        view.setUint16(offset + 2, 1); // QCLASS = IN
+        view.setUint16(offset + 2, 1);
 
         let binary = '';
         for (let i = 0; i < buf.length; i++) {
@@ -940,7 +935,6 @@
           const word = ((bytes[offset + i] << 8) | bytes[offset + i + 1]).toString(16);
           groups.push(word);
         }
-        // Compress longest run of zero groups per RFC 5952
         let bestStart = -1;
         let bestLen = 0;
         let curStart = -1;
@@ -1059,7 +1053,6 @@
         const wireType = queryType === 'DMARC' ? 'TXT' : queryType;
         const expectedCode = RECORD_TYPE_CODES[wireType] || 1;
         const timeoutMs = opts.timeoutMs || 4500;
-        // Default CD=1 (Checking Disabled) so domains undergoing NS/registrar transfers resolve immediately like DNSWatch
         const useCd = opts.cd !== undefined ? Boolean(opts.cd) : true;
         const encoded = encodeDnsWireQuery(qname, expectedCode, useCd);
         const url = `${endpointUrl}?dns=${encoded}`;
@@ -1480,11 +1473,6 @@
         return { status: 'NO DATA', values: [], ttls: [], ad: false };
       }
 
-      // Multi-resolver authoritative consensus engine:
-      // 1. Queries Google (8.8.8.8 CD=1 + rotated ECS), Cloudflare (1.1.1.1), and Quad9 Unfiltered (dns10 CD=1) in parallel.
-      // 2. If all responding resolvers agree -> returns immediately.
-      // 3. If resolvers disagree (stale recursive cache vs newly updated DNS) or miss -> queries server-side NetworkCalc API,
-      //    Control D, Wikimedia & AA.net, and selects the freshest authoritative answer instead of letting stale caches outvote it.
       function collectSecondaryResolvers(qname, queryType, outerSignal) {
         const wireBackups = ['controld', 'wikimedia', 'freifunk', 'cznic'];
         const randomizedName = randomizeDnsCase(qname);
@@ -1525,7 +1513,6 @@
           const maxTtl =
             Array.isArray(item.ttls) && item.ttls.length > 0 ? Math.max(...item.ttls) : 0;
           const freshHit = isFreshAuthoritativeTtl(maxTtl);
-          // Score favors live server-side lookup & freshly fetched standard-TTL records over ticked-down stale caches
           const freshnessBonus = (item.isServerOracle ? 2.5 : 0) + (freshHit ? 1.5 : 0);
 
           if (!groups.has(sig)) {
@@ -1579,20 +1566,16 @@
 
         if (primaryCandidates.length > 0) {
           const uniqueSigs = new Set(primaryCandidates.map((r) => normalizeAnswerSignature(r)));
-          // If at least 2 primary resolvers agree and none disagree -> instant return
           if (uniqueSigs.size === 1 && primaryCandidates.length >= 2) {
             return pickFreshestAuthoritativeResult(primaryCandidates);
           }
 
-          // Either only 1 resolver returned OK (others had stale NXDOMAIN/SERVFAIL) OR resolvers disagree ->
-          // cross-check server-side NetworkCalc + Control D + Wikimedia + AA.net to get the true live record!
           const extra = await collectSecondaryResolvers(qname, queryType, outerSignal);
           const best = pickFreshestAuthoritativeResult([...primaryCandidates, ...extra]);
           if (best) return best;
           return primaryCandidates[0];
         }
 
-        // None of Google, Cloudflare, or Quad9 returned OK -> check server-side NetworkCalc & secondary resolvers
         const extra = await collectSecondaryResolvers(qname, queryType, outerSignal);
         const secondaryOk = pickFreshestAuthoritativeResult(extra);
         if (secondaryOk) return secondaryOk;
@@ -1631,9 +1614,7 @@
       async function verifyDmarcDeep(resolverMode, target, initialRes, outerSignal) {
         if (!initialRes || initialRes.status === 'OK') return initialRes;
         const cleanDomain = stripDmarcPrefix(target);
-        const qname = `_dmarc.${cleanDomain}`;
 
-        // Verify whether the root domain exists so we don't mislabel a missing _dmarc label as NXDOMAIN
         if (initialRes.status === 'NXDOMAIN') {
           const rootCheck = await fetchAutoDualResolver(cleanDomain, 'NS', outerSignal);
           if (rootCheck && (rootCheck.status === 'OK' || rootCheck.status === 'NO DATA')) {
@@ -1641,7 +1622,6 @@
           }
         }
 
-        // Check for common misplaced DMARC locations (_dmarc.domain.com.domain.com or root @ TXT)
         const [doubleSuffixRes, rootTxtRes] = await Promise.all([
           fetchAutoDualResolver(`_dmarc.${cleanDomain}.${cleanDomain}`, 'DMARC', outerSignal),
           fetchAutoDualResolver(cleanDomain, 'DMARC', outerSignal)
@@ -1710,7 +1690,6 @@
           result = await verifyDmarcDeep(resolverMode, target, result, outerSignal);
         }
 
-        // If NS is queried on a subdomain and returns NO DATA, walk up to the zone apex (like DNSWatch)
         if (displayType === 'NS' && result && result.status === 'NO DATA' && !isRootDomain(target)) {
           const apexDomain = getBaseDomain(stripUnderscoreHost(target) || target);
           if (apexDomain && apexDomain !== target) {
@@ -1721,7 +1700,6 @@
           }
         }
 
-        // If any non-DMARC query returns NXDOMAIN on a subdomain/host, verify whether the apex domain exists
         if (
           displayType !== 'DMARC' &&
           displayType !== 'PTR' &&
@@ -1767,6 +1745,11 @@
         { pattern: /\.(dynadot\.com|dyna-ns\.net)$/i, name: 'Dynadot', style: 'bg-sky-50 text-sky-700 border-sky-200' },
         { pattern: /\.dnsowl\.com$/i, name: 'NameSilo', style: 'bg-teal-50 text-teal-700 border-teal-200' },
         { pattern: /\.spaceship\.net$/i, name: 'Spaceship', style: 'bg-violet-50 text-violet-700 border-violet-200' },
+        { pattern: /\.namebrightdns\.com$/i, name: 'NameBright', style: 'bg-amber-50 text-amber-800 border-amber-200' },
+        { pattern: /\.cloudns\.(net|org|biz|info|cc|ch|co\.uk|com\.au|in|us|eu)$/i, name: 'ClouDNS', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.bigrock\.(in|com)$/i, name: 'BigRock', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.cosmotown\.com$/i, name: 'Cosmotown', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.(atakdns|atakdomain)\.com$/i, name: 'Atak Domain', style: 'bg-rose-50 text-rose-700 border-rose-200' },
         { pattern: /\.name-services\.com$/i, name: 'Enom', style: 'bg-slate-100 text-slate-700 border-slate-300' },
         { pattern: /\.(worldnic|register)\.com$/i, name: 'Network Solutions', style: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
         { pattern: /\.sav\.com$/i, name: 'Sav', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
@@ -1785,11 +1768,6 @@
         { pattern: /\.ultradns\.(com|net|org|co\.uk)$/i, name: 'UltraDNS', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
         { pattern: /\.zoho(corp)?\.com$/i, name: 'Zoho', style: 'bg-amber-50 text-amber-800 border-amber-200' },
         { pattern: /\.123-reg\.co\.uk$/i, name: '123 Reg', style: 'bg-blue-50 text-blue-700 border-blue-200' },
-        { pattern: /\.namebrightdns\.com$/i, name: 'NameBright', style: 'bg-sky-50 text-sky-700 border-sky-200' },
-        { pattern: /\.cloudns\.(net|org|eu|info|biz|us|in|co\.uk|asia|cl|ca|au|cc|tv|me|pro|pw|xyz)$/i, name: 'ClouDNS', style: 'bg-blue-50 text-blue-700 border-blue-200' },
-        { pattern: /\.bigrock\.(in|com)$/i, name: 'BigRock', style: 'bg-orange-50 text-orange-700 border-orange-200' },
-        { pattern: /\.cosmotown\.com$/i, name: 'Cosmotown', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-        { pattern: /\.(atakdns|atakdomain)\.com$/i, name: 'Atak Domain', style: 'bg-red-50 text-red-700 border-red-200' },
         { pattern: /\.(sedoparking|bodis|parkingcrew|dsredirection|above|voodoo)\.(com|net)$/i, name: 'Parked Domain', style: 'bg-amber-50 text-amber-800 border-amber-200' }
       ];
 
@@ -1808,17 +1786,36 @@
         { pattern: /\.hostinger\./i, name: 'Hostinger', style: 'bg-purple-50 text-purple-700 border-purple-200' }
       ];
 
-      function detectDnsProvider(nsValues) {
+      function detectDnsProvider(nsValues, domainHint = '') {
         if (!Array.isArray(nsValues) || nsValues.length === 0) return null;
-        for (const ns of nsValues) {
-          const clean = String(ns).replace(/\.$/, '').trim().toLowerCase();
+        const cleanNsList = nsValues
+          .map((ns) => String(ns).replace(/\.$/, '').trim().toLowerCase())
+          .filter(Boolean);
+
+        for (const clean of cleanNsList) {
           for (const entry of NS_PROVIDERS) {
             if (entry.pattern.test(clean)) {
               return { name: entry.name, style: entry.style };
             }
           }
         }
-        const firstClean = String(nsValues[0]).replace(/\.$/, '').trim().toLowerCase();
+
+        // Detect self-hosted Vesta nameservers (ns1.domainname.com / ns2.domainname.com)
+        const cleanTarget = String(domainHint || '').replace(/\.$/, '').trim().toLowerCase();
+        const baseTarget = getBaseDomain(stripUnderscoreHost(cleanTarget) || cleanTarget);
+        const isVestaNs = cleanNsList.some(
+          (ns) =>
+            (baseTarget && (ns === `ns1.${baseTarget}` || ns === `ns2.${baseTarget}`)) ||
+            (cleanTarget && (ns === `ns1.${cleanTarget}` || ns === `ns2.${cleanTarget}`))
+        );
+        if (isVestaNs) {
+          return {
+            name: 'Vesta',
+            style: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+          };
+        }
+
+        const firstClean = cleanNsList[0];
         const fallbackBase = getBaseDomain(firstClean);
         if (fallbackBase) {
           return {
@@ -1854,7 +1851,7 @@
         const pending = resolveQuery(resolverMode, baseDomain, 'NS', outerSignal)
           .then((nsRes) => {
             if (nsRes && nsRes.status === 'OK' && Array.isArray(nsRes.values)) {
-              return detectDnsProvider(nsRes.values);
+              return detectDnsProvider(nsRes.values, baseDomain);
             }
             return null;
           })
@@ -1865,7 +1862,7 @@
       }
 
       /* =====================================================================
-       * DNSBL Blacklist Checking (IPv4 & Domain) & Zero-Storage Cleanup
+       * DNSBL Blacklist Checking (Strict Green / Red + 2x Confirmation on Listed)
        * ===================================================================== */
       const ACTIVE_DNSBL_ZONES = [
         {
@@ -1944,8 +1941,6 @@
         validPattern: /^127\.0\.0\.2$/
       };
 
-      // Dedicated non-anycast-rotating resolvers eligible for canary verification,
-      // plus high-throughput public anycast shards for catching positive LISTED hits.
       const DNSBL_PROBES = [
         { id: 'controld', resolver: 'controld', canVerifyClean: true },
         { id: 'wikimedia', resolver: 'wikimedia', canVerifyClean: true },
@@ -1955,19 +1950,18 @@
         { id: 'google-2', resolver: 'google', ecs: '8.8.8.0/24', canVerifyClean: false }
       ];
 
+      const DNSBL_RECHECK_PROBES = [
+        { id: 'digitale', resolver: 'digitale', canVerifyClean: true },
+        { id: 'dnssb', resolver: 'dnssb', canVerifyClean: true },
+        { id: 'alidns', resolver: 'alidns', canVerifyClean: true },
+        { id: 'quad9raw', resolver: 'quad9raw', canVerifyClean: true },
+        { id: 'cloudflare', resolver: 'cloudflare', canVerifyClean: true },
+        { id: 'google-recheck', resolver: 'google', ecs: '9.9.9.0/24', canVerifyClean: false }
+      ];
+
       const FAST_DNSBL_PROBES = [
         { id: 'google', resolver: 'google', canVerifyClean: true },
         { id: 'cloudflare', resolver: 'cloudflare', canVerifyClean: true }
-      ];
-
-      const RECHECK_DNSBL_PROBES = [
-        { id: 'recheck-digitale', resolver: 'digitale', canVerifyClean: true },
-        { id: 'recheck-dnssb', resolver: 'dnssb', canVerifyClean: true },
-        { id: 'recheck-alidns', resolver: 'alidns', canVerifyClean: true },
-        { id: 'recheck-quad9raw', resolver: 'quad9raw', canVerifyClean: true },
-        { id: 'recheck-cloudflare', resolver: 'cloudflare', canVerifyClean: true },
-        { id: 'recheck-google-3', resolver: 'google', ecs: '9.9.9.0/24', canVerifyClean: false },
-        { id: 'recheck-google-4', resolver: 'google', ecs: '208.67.222.0/24', canVerifyClean: false }
       ];
 
       function verifyCanaryForProbe(probe, zoneObj, outerSignal) {
@@ -2042,13 +2036,10 @@
           };
 
           for (const probe of probes) {
-            const ecsSubnet =
-              probe.ecs || (probe.resolver === 'google' ? nextFreshEcs() : undefined);
-
             dnsblQueryLimiter(() =>
               fetchSingleDoH(probe.resolver, queryHost, 'A', outerSignal, {
                 timeoutMs: 3800,
-                ecs: ecsSubnet
+                ecs: probe.ecs || undefined
               })
             )
               .then(async (res) => {
@@ -2089,50 +2080,40 @@
         });
       }
 
-      // Check once normally; ONLY if listed or yellow (blocked), recheck to return strictly LISTED (red) or CLEAN (green)
+      async function confirmListedZoneOnce(queryHost, zoneObj, outerSignal) {
+        const confirmProbes = [
+          { id: 'google-confirm', resolver: 'google', ecs: nextFreshEcs(), canVerifyClean: false },
+          { id: 'controld-confirm', resolver: 'controld', canVerifyClean: true },
+          { id: 'wikimedia-confirm', resolver: 'wikimedia', canVerifyClean: true }
+        ];
+        const confirmHost = randomizeDnsCase(queryHost);
+        const res = await evaluateDnsblZoneWithProbes(confirmHost, zoneObj, confirmProbes, outerSignal);
+        return Boolean(res && res.listed);
+      }
+
       async function checkDnsblZoneWithConfirm(queryHost, zoneObj, probePool, outerSignal) {
-        const firstPass = await evaluateDnsblZoneWithProbes(
-          queryHost,
-          zoneObj,
-          probePool,
-          outerSignal
-        );
+        let first = await evaluateDnsblZoneWithProbes(queryHost, zoneObj, probePool, outerSignal);
 
-        if (!firstPass || (outerSignal && outerSignal.aborted)) {
-          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-        }
-
-        if (firstPass.listed) {
-          const secondPass = await evaluateDnsblZoneWithProbes(
+        // If inconclusive/blocked on primary probes, recheck across backup resolvers
+        if (first && !first.listed && first.blocked && (!outerSignal || !outerSignal.aborted)) {
+          const second = await evaluateDnsblZoneWithProbes(
             randomizeDnsCase(queryHost),
             zoneObj,
-            probePool,
+            DNSBL_RECHECK_PROBES,
             outerSignal
           );
-          return secondPass && secondPass.listed
-            ? { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false }
-            : { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-        }
-
-        if (firstPass.blocked) {
-          const recheckPass = await evaluateDnsblZoneWithProbes(
-            randomizeDnsCase(queryHost),
-            zoneObj,
-            RECHECK_DNSBL_PROBES,
-            outerSignal
-          );
-          if (recheckPass && recheckPass.listed && !(outerSignal && outerSignal.aborted)) {
-            const confirmListed = await evaluateDnsblZoneWithProbes(
-              queryHost,
-              zoneObj,
-              RECHECK_DNSBL_PROBES,
-              outerSignal
-            );
-            if (confirmListed && confirmListed.listed) {
-              return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
-            }
+          if (second) {
+            first = second;
           }
-          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+        }
+
+        // If flagged as LISTED, recheck 1 more time (2 checks total) before confirming
+        if (first && first.listed && (!outerSignal || !outerSignal.aborted)) {
+          const confirmed = await confirmListedZoneOnce(queryHost, zoneObj, outerSignal);
+          if (!confirmed) {
+            return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+          }
+          return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
         }
 
         return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
@@ -2154,18 +2135,12 @@
           ACTIVE_DNSBL_ZONES.map((z) => checkSingleDnsblZone(ipv4, z, outerSignal))
         )
           .then((checks) => {
-            const normalizedChecks = checks.map((c) =>
-              c && c.listed
-                ? { name: c.name, state: 'LISTED', listed: true, blocked: false }
-                : { name: c.name, state: 'CLEAN', listed: false, blocked: false }
-            );
-            const listedOn = normalizedChecks.filter((c) => c.listed).map((c) => c.name);
+            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
             return {
               ip: ipv4,
               status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
               listedOn,
-              restrictedZones: [],
-              checks: normalizedChecks
+              checks
             };
           })
           .catch((err) => {
@@ -2191,18 +2166,12 @@
           })
         )
           .then((checks) => {
-            const normalizedChecks = checks.map((c) =>
-              c && c.listed
-                ? { name: c.name, state: 'LISTED', listed: true, blocked: false }
-                : { name: c.name, state: 'CLEAN', listed: false, blocked: false }
-            );
-            const listedOn = normalizedChecks.filter((c) => c.listed).map((c) => c.name);
+            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
             return {
               domain: host,
               status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
               listedOn,
-              restrictedZones: [],
-              checks: normalizedChecks
+              checks
             };
           })
           .catch((err) => {
@@ -2291,7 +2260,6 @@
             domain: baseDomain,
             status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
             listedOn,
-            restrictedZones: [],
             checks: mergedChecks
           };
         });
@@ -2345,7 +2313,7 @@
       }
 
       /* =====================================================================
-       * Bulk Lookup Execution Engine
+       * Bulk Lookup Execution & Automatic 5s Pending Recheck Engine
        * ===================================================================== */
       function buildLookupTasks(targets, selectedType) {
         const tasks = [];
@@ -2370,6 +2338,7 @@
               misplacedNote: '',
               cnameChain: [],
               resolvedVia: '',
+              justPropagated: false,
               error: ''
             });
             continue;
@@ -2404,6 +2373,7 @@
               misplacedNote: '',
               cnameChain: [],
               resolvedVia: '',
+              justPropagated: false,
               error: ''
             });
           }
@@ -2412,8 +2382,257 @@
         return tasks;
       }
 
+      const AUTO_RECHECK_INTERVAL_SEC = 5;
+      const AUTO_RECHECK_MAX_TRIES = 3;
+      const AUTO_RECHECK_MAX_DURATION_MS = 30 * 1000;
+      const PENDING_RECHECK_STATUSES = new Set(['NO DATA', 'NXDOMAIN', 'ERROR']);
+
+      function getPendingRecheckRows() {
+        return state.results.filter((r) => PENDING_RECHECK_STATUSES.has(r.status));
+      }
+
+      function updateResultsSummaryText(filteredCount = getFilteredResults().length) {
+        if (!dom.resultsSummary) return;
+        const baseText = `${filteredCount} ${filteredCount === 1 ? 'row' : 'rows'}${
+          filteredCount !== state.results.length ? ` of ${state.results.length}` : ''
+        }`;
+        const pendingCount = getPendingRecheckRows().length;
+
+        if (state.autoRecheckActive && pendingCount > 0) {
+          const tryNum = Math.min(AUTO_RECHECK_MAX_TRIES, state.autoRecheckAttempts + (state.isRunning ? 0 : 1));
+          const statusSuffix = state.isRunning
+            ? ` · Rechecking ${pendingCount} pending (try ${tryNum}/${AUTO_RECHECK_MAX_TRIES})...`
+            : ` · Auto-rechecking ${pendingCount} pending in ${state.autoRecheckCountdown}s (try ${tryNum}/${AUTO_RECHECK_MAX_TRIES})`;
+          setText(dom.resultsSummary, `${baseText}${statusSuffix}`);
+        } else {
+          setText(dom.resultsSummary, baseText);
+        }
+      }
+
+      function stopAutoRecheck() {
+        if (state.autoRecheckTimer) {
+          clearInterval(state.autoRecheckTimer);
+          state.autoRecheckTimer = null;
+        }
+        state.autoRecheckActive = false;
+        state.autoRecheckCountdown = 0;
+        state.autoRecheckAttempts = 0;
+        state.autoRecheckStartedAt = 0;
+        if (!state.isRunning && dom.stopBtn) {
+          dom.stopBtn.disabled = true;
+        }
+        updateResultsSummaryText();
+      }
+
+      function scheduleNextAutoRecheck(isInitialStart = false) {
+        if (state.autoRecheckTimer) {
+          clearInterval(state.autoRecheckTimer);
+          state.autoRecheckTimer = null;
+        }
+
+        const pendingRows = getPendingRecheckRows();
+        if (pendingRows.length === 0) {
+          const wasActive = state.autoRecheckActive;
+          stopAutoRecheck();
+          if (wasActive && state.results.length > 0) {
+            showToast('All targets resolved!');
+          }
+          return;
+        }
+
+        if (isInitialStart) {
+          state.autoRecheckAttempts = 0;
+          state.autoRecheckStartedAt = Date.now();
+        }
+
+        const elapsedMs = Date.now() - state.autoRecheckStartedAt;
+        if (
+          state.autoRecheckAttempts >= AUTO_RECHECK_MAX_TRIES ||
+          elapsedMs >= AUTO_RECHECK_MAX_DURATION_MS
+        ) {
+          stopAutoRecheck();
+          showToast('Auto-recheck stopped after 3 tries / 30s');
+          return;
+        }
+
+        state.autoRecheckActive = true;
+        state.autoRecheckCountdown = AUTO_RECHECK_INTERVAL_SEC;
+        if (dom.stopBtn) dom.stopBtn.disabled = false;
+        updateResultsSummaryText();
+
+        state.autoRecheckTimer = setInterval(() => {
+          if (!state.autoRecheckActive) {
+            clearInterval(state.autoRecheckTimer);
+            state.autoRecheckTimer = null;
+            return;
+          }
+          if (state.isRunning) return;
+
+          if (Date.now() - state.autoRecheckStartedAt >= AUTO_RECHECK_MAX_DURATION_MS) {
+            stopAutoRecheck();
+            showToast('Auto-recheck stopped after 30s');
+            return;
+          }
+
+          state.autoRecheckCountdown--;
+          if (state.autoRecheckCountdown <= 0) {
+            clearInterval(state.autoRecheckTimer);
+            state.autoRecheckTimer = null;
+            runAutoRecheckPass();
+          } else {
+            updateResultsSummaryText();
+          }
+        }, 1000);
+      }
+
+      async function runAutoRecheckPass() {
+        if (state.isRunning || !state.autoRecheckActive) return;
+        const pendingRows = getPendingRecheckRows();
+        if (pendingRows.length === 0) {
+          scheduleNextAutoRecheck();
+          return;
+        }
+
+        state.autoRecheckAttempts++;
+        const resolverMode = dom.resolverSelect ? dom.resolverSelect.value : 'auto';
+        state.isRunning = true;
+        const controller = new AbortController();
+        state.activeController = controller;
+
+        if (dom.checkDnsBtn) dom.checkDnsBtn.disabled = true;
+        if (dom.stopBtn) dom.stopBtn.disabled = false;
+        if (dom.progressBar) dom.progressBar.style.width = '10%';
+
+        state.networkCalcCache.clear();
+        for (const row of pendingRows) {
+          const baseDom = getBaseDomain(stripUnderscoreHost(row.target) || row.target);
+          if (baseDom) state.providerCache.delete(baseDom);
+          row.status = 'CHECKING';
+        }
+        renderResultsTable();
+
+        let completed = 0;
+        const total = pendingRows.length;
+        const workerLimiter = createLimiter(20);
+        const backgroundTasks = [];
+        const rowsByTarget = new Map();
+        for (const r of state.results) {
+          if (!rowsByTarget.has(r.target)) rowsByTarget.set(r.target, []);
+          rowsByTarget.get(r.target).push(r);
+        }
+
+        await Promise.all(
+          pendingRows.map((row) =>
+            workerLimiter(async () => {
+              if (controller.signal.aborted) return;
+
+              const res = await resolveQuery(resolverMode, row.target, row.displayType, controller.signal);
+              if (controller.signal.aborted) return;
+
+              row.status = res.status;
+              row.values = res.values || [];
+              row.ttls = res.ttls || [];
+              row.ad = Boolean(res.ad);
+              row.isDiff = Boolean(res.isDiff);
+              row.compareNote = res.compareNote || '';
+              row.misplacedNote = res.misplacedNote || '';
+              row.cnameChain = Array.isArray(res.cnameChain) ? res.cnameChain : [];
+              row.resolvedVia = res.resolvedVia || '';
+              row.error = res.error || '';
+
+              if (row.status === 'OK') {
+                row.justPropagated = true;
+                const domainRows = rowsByTarget.get(row.target) || [];
+
+                if (row.displayType === 'NS') {
+                  row.provider = detectDnsProvider(row.values, row.target);
+                  const baseDom = getBaseDomain(stripUnderscoreHost(row.target) || row.target);
+                  if (baseDom && row.provider) {
+                    state.providerCache.set(baseDom, Promise.resolve(row.provider));
+                  }
+                  for (const peer of domainRows) {
+                    if (!peer.provider) peer.provider = row.provider;
+                  }
+                } else if (row.displayType === 'PTR') {
+                  row.provider = detectPtrProvider(row.values);
+                } else if (!row.isIp && !row.provider) {
+                  backgroundTasks.push(
+                    resolveDomainProvider(resolverMode, row.target, controller.signal).then((prov) => {
+                      if (prov) {
+                        for (const peer of domainRows) {
+                          peer.provider = prov;
+                        }
+                        scheduleRender();
+                      }
+                    })
+                  );
+                }
+
+                if (
+                  (row.displayType === 'A' && row.status === 'OK') ||
+                  (row.displayType === 'PTR' && row.isIp)
+                ) {
+                  backgroundTasks.push(autoCheckRowDnsbl(row, controller.signal));
+                }
+
+                if (!row.isIp) {
+                  const knownIps =
+                    row.displayType === 'A' ? row.values.filter((v) => isValidIPv4(v)) : [];
+                  backgroundTasks.push(
+                    autoCheckRowDomainDnsbl(row, controller.signal, knownIps).then(() => {
+                      for (const peer of domainRows) {
+                        peer.domainDnsbl = row.domainDnsbl;
+                      }
+                      scheduleRender();
+                    })
+                  );
+                }
+              }
+
+              completed++;
+              if (dom.progressBar && !controller.signal.aborted) {
+                const pct = Math.min(96, Math.round((completed / total) * 100));
+                dom.progressBar.style.width = `${pct}%`;
+              }
+              scheduleRender();
+            })
+          )
+        );
+
+        if (backgroundTasks.length > 0 && !controller.signal.aborted) {
+          await Promise.allSettled(backgroundTasks);
+        }
+
+        state.isRunning = false;
+        state.activeController = null;
+        if (dom.checkDnsBtn) dom.checkDnsBtn.disabled = false;
+        if (dom.progressBar) {
+          dom.progressBar.style.width = '100%';
+          setTimeout(() => {
+            if (!state.isRunning && dom.progressBar) {
+              dom.progressBar.style.width = '0%';
+            }
+          }, 450);
+        }
+
+        scheduleRender(true);
+        if (!controller.signal.aborted && state.autoRecheckActive) {
+          scheduleNextAutoRecheck();
+        } else if (dom.stopBtn) {
+          dom.stopBtn.disabled = true;
+        }
+      }
+
       function stopBulkLookup() {
-        if (!state.isRunning) return;
+        const hadAutoRecheck = state.autoRecheckActive;
+        stopAutoRecheck();
+        if (!state.isRunning) {
+          if (hadAutoRecheck) {
+            renderResultsTable();
+            showToast('Auto-recheck stopped');
+          }
+          return;
+        }
         if (state.activeController) {
           state.activeController.abort();
         }
@@ -2445,6 +2664,7 @@
 
       async function runBulkLookup() {
         if (state.isRunning) return;
+        stopAutoRecheck();
         const targets = parseTargets(dom.domainInput ? dom.domainInput.value : '');
 
         if (targets.length === 0) {
@@ -2518,7 +2738,6 @@
           );
         }
 
-        // Streaming pipeline: resolve DNS and immediately kick off IPv4 & Domain DNSBL checks per row
         await Promise.all(
           tasks.map((row) =>
             workerLimiter(async () => {
@@ -2539,7 +2758,7 @@
               row.error = res.error || '';
 
               if (row.displayType === 'NS' && row.status === 'OK') {
-                row.provider = detectDnsProvider(row.values);
+                row.provider = detectDnsProvider(row.values, row.target);
                 const baseDom = getBaseDomain(stripUnderscoreHost(row.target) || row.target);
                 if (baseDom && row.provider) {
                   state.providerCache.set(baseDom, Promise.resolve(row.provider));
@@ -2559,7 +2778,6 @@
                 }
               }
 
-              // Immediately start IPv4 DNSBL check as soon as an A or PTR row resolves
               if (
                 (row.displayType === 'A' && row.status === 'OK') ||
                 (row.displayType === 'PTR' && row.isIp)
@@ -2567,7 +2785,6 @@
                 backgroundTasks.push(autoCheckRowDnsbl(row, controller.signal));
               }
 
-              // Immediately start Domain DNSBL + Provider check (reusing A-record IPs if available)
               if (!row.isIp) {
                 const domainRows = rowsByTarget.get(row.target) || [];
                 const aRow = domainRows.find((r) => r.displayType === 'A');
@@ -2617,6 +2834,9 @@
         }, 4000);
 
         scheduleRender(true);
+        if (!controller.signal.aborted) {
+          scheduleNextAutoRecheck(true);
+        }
       }
 
       /* =====================================================================
@@ -2658,7 +2878,7 @@
         const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
         const detailChips = checks
           .map((item) => {
-            if (item.state === 'LISTED' || item.listed) {
+            if (item.state === 'LISTED') {
               return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
             }
             return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
@@ -2671,7 +2891,7 @@
               <button
                 type="button"
                 data-toggle-bl="true"
-                title="Click to view Spamhaus ZEN, Barracuda, RATS & Suomispam status"
+                title="Clean across Spamhaus ZEN, Barracuda, RATS & Suomispam (click to inspect)"
                 class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
               >Clean ▸</button>
               <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">${detailChips}</span>
@@ -2680,7 +2900,7 @@
         }
 
         const listedChips = checks
-          .filter((item) => item.state === 'LISTED' || item.listed)
+          .filter((item) => item.state === 'LISTED')
           .map(
             (item) =>
               `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
@@ -2708,7 +2928,7 @@
         const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
         const allChips = checks
           .map((item) => {
-            if (item.state === 'LISTED' || item.listed) {
+            if (item.state === 'LISTED') {
               return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
             }
             return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
@@ -2721,7 +2941,7 @@
               <button
                 type="button"
                 data-toggle-bl="true"
-                title="Clean on Spamhaus DBL, SURBL, URIBL, SEM URI, NordSpam DBL & Barracuda (click to inspect)"
+                title="Clean across Spamhaus DBL, SURBL, URIBL, SEM URI, NordSpam DBL & Barracuda (click to inspect)"
                 class="inline-flex items-center justify-center p-0.5 rounded-full hover:bg-emerald-50 cursor-pointer"
               ><span class="inline-block w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-100"></span></button>
               <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">${allChips}</span>
@@ -2730,7 +2950,7 @@
         }
 
         const listedChips = checks
-          .filter((item) => item.state === 'LISTED' || item.listed)
+          .filter((item) => item.state === 'LISTED')
           .map(
             (item) =>
               `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
@@ -2781,6 +3001,12 @@
         if (row.provider && showProvider) {
           badges.push(
             `<span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border ${row.provider.style}">${escapeHtml(row.provider.name)}</span>`
+          );
+        }
+
+        if (row.justPropagated) {
+          badges.push(
+            `<span title="Resolved during automatic propagation recheck" class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-cyan-50 text-cyan-700 border border-cyan-200">LIVE</span>`
           );
         }
 
@@ -2894,8 +3120,7 @@
           const hasDomListed = Boolean(domBl && domBl.status === 'LISTED');
           const hasListed = hasIpListed || hasDomListed;
           const hasIpClean =
-            blEntries.length > 0 &&
-            blEntries.every((b) => b && b.status === 'CLEAN');
+            blEntries.length > 0 && blEntries.every((b) => b && b.status === 'CLEAN');
           const hasDomClean = Boolean(domBl && domBl.status === 'CLEAN');
           const hasClean = !hasListed && (hasIpClean || hasDomClean);
 
@@ -2934,14 +3159,7 @@
         if (!dom.resultsTbody) return;
         const filtered = getFilteredResults();
 
-        if (dom.resultsSummary) {
-          setText(
-            dom.resultsSummary,
-            `${filtered.length} ${filtered.length === 1 ? 'row' : 'rows'}${
-              filtered.length !== state.results.length ? ` of ${state.results.length}` : ''
-            }`
-          );
-        }
+        updateResultsSummaryText(filtered.length);
 
         if (filtered.length === 0) {
           const emptyMsg =
@@ -3154,6 +3372,7 @@
       on(dom.stopBtn, 'click', stopBulkLookup);
 
       on(dom.clearBtn, 'click', () => {
+        stopAutoRecheck();
         if (state.isRunning) stopBulkLookup();
         if (dom.domainInput) dom.domainInput.value = '';
         if (dom.searchInput) dom.searchInput.value = '';
@@ -3244,6 +3463,7 @@
         const remaining = autoCleanDeadline - Date.now();
         if (remaining <= 0) {
           if (!state.isRunning) {
+            stopAutoRecheck();
             state.results = [];
             purgeBrowserStorageAndCache();
             renderResultsTable();
